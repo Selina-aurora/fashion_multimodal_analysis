@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""V103: remove design verification only. Run next to original v102.py."""
+import argparse, csv, io, random, shutil, time, zipfile
+from pathlib import Path
+from unittest.mock import patch
+import v102 as base
+
+H=Path(__file__).resolve().parent
+O=H/'output_v103'
+NAME='PRD32_1126_V103_SINGLE_PASS_AB_RESULTS.zip'
+DEST=H.parent/NAME
+LATEST=Path('/workspace/00_PRD_LATEST/by_name')/NAME
+need, sha, read, write=base.need, base.sha, base.read, base.write
+
+def one(m,r,b,arm,timeout):
+    need(arm in ('A','B'),'INVALID_ARM')
+    if arm=='A':
+        return base.one(m,r,b,'A',timeout)
+    # Exactly the existing first-pass payload. No verifier, even for design.
+    body=base.payload(m,r,b,'A')
+    t=time.perf_counter(); first=base.infer(body,timeout)
+    out=dict(first)
+    out.update(question_id=r['question_id'],question_type=r['question_type'],
+               arm='B',image_sha256=sha(b),steps=[first],model_calls=1,
+               http_ms=(time.perf_counter()-t)*1000)
+    out['usage']={'completion_tokens':first['usage'].get('completion_tokens',0) or 0}
+    return out
+
+def logic_test(rows,images):
+    for typ in base.TYPES:
+        r=next(r for r in rows if r['question_type']==typ)
+        b=images[r['image_name']]; calls=[]
+        def fake(body,timeout):
+            calls.append(body)
+            return {'raw_answer':'synthetic response '+str(len(calls)), 'error':None,
+                    'finish_reason':'stop','usage':{'completion_tokens':3},
+                    'request_sha256':'synthetic','http_ms':1.0}
+        with patch.object(base,'infer',side_effect=fake):
+            a=one('test',r,b,'A',90); acalls=list(calls); calls.clear()
+            c=one('test',r,b,'B',90); bcalls=list(calls)
+        need(acalls[0]==bcalls[0],'FIRST_PASS_DRIFT')
+        need(a['model_calls']==(2 if typ=='设计解析' else 1),'A_CALL_COUNT')
+        need(c['model_calls']==1 and len(bcalls)==1,'B_CALL_COUNT')
+        need(a['usage']['completion_tokens']==3*a['model_calls'],'A_TOKEN_COUNT')
+        need(c['usage']['completion_tokens']==3,'B_TOKEN_COUNT')
+        need(a['raw_answer']==('synthetic response 2' if typ=='设计解析' else 'synthetic response 1'),'A_FINAL')
+        need(c['raw_answer']=='synthetic response 1','B_FINAL')
+
+def selftest():
+    base.selftest(); rows,images=base.data(); logic_test(rows,images)
+    print('V103_SELFTEST_PASS: 4 types, first-pass payload equality, A=50/B=40 expected calls; NO_GPU',flush=True)
+
+def preflight():
+    rows,images,m=base.preflight()
+    need(len(rows)==40,'DEV40_REQUIRED')
+    print('V103_PREFLIGHT_PASS: existing FP16, locked DEV40, no inference',flush=True)
+    return rows,images,m
+
+def pack():
+    # Preserve all V102 output; publish only new V103 evidence.
+    need(not DEST.exists() and not LATEST.exists(),'PRESERVE_RESULTS')
+    tmp=DEST.with_suffix('.tmp')
+    with zipfile.ZipFile(tmp,'x',zipfile.ZIP_DEFLATED) as z:
+        for p in sorted(O.rglob('*')):
+            if p.is_file():z.write(p,p.relative_to(O))
+    with zipfile.ZipFile(tmp) as z:need(z.testzip() is None,'ZIP_CRC')
+    tmp.rename(DEST)
+    LATEST.parent.mkdir(parents=True,exist_ok=True)
+    lt=LATEST.with_suffix('.tmp')
+    with DEST.open('rb') as src,lt.open('xb') as dst:shutil.copyfileobj(src,dst)
+    lt.rename(LATEST)
+    print('RESULT_ZIP',LATEST,flush=True)
+
+def live(a):
+    rows,images,m=preflight()
+    need(not O.exists() and not DEST.exists() and not LATEST.exists(),'OUTPUT_EXISTS: preserve previous evidence')
+    O.mkdir(exist_ok=False)
+    write(O/'V103_RUN_CONFIG.json',{
+        'model':m,'endpoint':base.BASE,'order':'paired AB/BA alternation',
+        'candidate':'A=V102 A (design verification only); B=single pass for all four types',
+        'max_tokens':256,'temperature':0,'top_p':1,'scope':'DEV_ONLY_DIAGNOSTIC',
+        'holdout_reads':0,'v102_source_sha256':sha(Path(base.__file__).read_bytes()),
+        'v103_source_sha256':sha(Path(__file__).read_bytes()),
+        'expected_formal_requests':80,'expected_formal_model_calls':90})
+    runs=[];warm=[]
+    try:
+        from PIL import Image,ImageDraw
+        im=Image.new('RGB',(224,224),'white');ImageDraw.Draw(im).rectangle((40,40,180,180),outline='red',width=3)
+        buf=io.BytesIO();im.save(buf,format='JPEG');b=buf.getvalue()
+        r={'question_id':'synthetic','question_type':'属性查询','question':'红框内是否有可辨认的服饰？'}
+        for arm in 'ABBA':
+            e=one(m,r,b,arm,a.timeout);warm.append(e);write(O/'V103_WARMUP.json',warm)
+            need(e['error'] is None and bool(e['raw_answer'].strip()),'WARMUP_FAILED')
+        for i,r in enumerate(rows):
+            need(base.model_id()==m,'MODEL_ID_CHANGED')
+            for arm in ('AB' if i%2==0 else 'BA'):
+                e=one(m,r,images[r['image_name']],arm,a.timeout);runs.append(e);write(O/'V103_RAW.json',runs)
+                print(r['question_id'],arm,e['model_calls'],e['finish_reason'],round(e['http_ms'],1),e['error'],flush=True)
+                need(e['error'] is None and all(s['error'] is None for s in e['steps']),'LIVE_API_ERROR: preserve partial results')
+        need(base.model_id()==m,'MODEL_ID_CHANGED')
+        by={(e['question_id'],e['arm']):e for e in runs}
+        need(len(by)==80,'INCOMPLETE')
+        need(sum(e['model_calls'] for e in runs if e['arm']=='A')==50,'A_CALL_COUNT')
+        need(sum(e['model_calls'] for e in runs if e['arm']=='B')==40,'B_CALL_COUNT')
+        need(all(by[r['question_id'],'A']['steps'][0]['request_sha256']==by[r['question_id'],'B']['steps'][0]['request_sha256'] for r in rows),'FIRST_PASS_HASH_DRIFT')
+        # References are only loaded after all raw predictions are on disk.
+        refs={x['question_id']:x for x in read(base.R/'review_reference.json')}
+        rng=random.SystemRandom();key={};review=[]
+        for r in rows:
+            q=r['question_id'];order=['A','B'];rng.shuffle(order);key[q]={'X':order[0],'Y':order[1]}
+            review.append({'question_id':q,'question_type':r['question_type'],'image_file':'images/'+r['image_name'],
+                'question':r['question'],'reference_answer':refs[q]['reference_answer'],
+                'reference_status':'NEEDS_ARBITRATION' if refs[q]['score'] not in ('0','1') else 'HISTORICAL_REFERENCE',
+                'answer_X':by[q,order[0]]['raw_answer'],'answer_Y':by[q,order[1]]['raw_answer'],
+                'score_X':'','score_Y':'','reason':''})
+        with (O/'V103_BLIND_REVIEW.csv').open('w',encoding='utf-8-sig',newline='') as f:
+            w=csv.DictWriter(f,fieldnames=list(review[0]));w.writeheader();w.writerows(review)
+        write(O/'V103_ARM_KEY_DO_NOT_OPEN_BEFORE_REVIEW.json',key)
+        (O/'images').mkdir()
+        for n,b in images.items():(O/'images'/n).write_bytes(b)
+        arms={arm:{'model_calls':sum(e['model_calls'] for e in runs if e['arm']==arm),
+                  'all':base.stats([e for e in runs if e['arm']==arm]),
+                  'by_type':{t:base.stats([e for e in runs if e['arm']==arm and e['question_type']==t]) for t in base.TYPES}} for arm in 'AB'}
+        write(O/'V103_SUMMARY.json',{'status':'AWAITING_BLIND_REVIEW','formal_requests':len(runs),
+            'formal_model_calls':sum(e['model_calls'] for e in runs),'warmups':len(warm),
+            'warmup_model_calls':sum(e['model_calls'] for e in warm),'arms':arms,
+            'exact_answer_match':sum(by[r['question_id'],'A']['raw_answer']==by[r['question_id'],'B']['raw_answer'] for r in rows),
+            'first_pass_answer_match':sum(by[r['question_id'],'A']['steps'][0]['raw_answer']==by[r['question_id'],'B']['steps'][0]['raw_answer'] for r in rows),
+            'semantic_gate':None,'production_promotion':False,'holdout_reads':0,
+            'limitations':['DEV40 marked image VQA, not full-chain evaluation.','Cache and order effects remain possible; same-run paired timing only.',
+                           'No GT or reference answers in model payload.','Semantic accuracy requires blinded scoring and independent holdout before promotion.']})
+    except BaseException as e:
+        write(O/'V103_FAILURE.json',{'status':'BLOCKED','error_type':type(e).__name__,'message':str(e),'completed_requests':len(runs),'warmups':len(warm)})
+        raise
+    finally:pack()
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('--phase',required=True,choices=['selftest','preflight','live'])
+    for flag in ('confirm-local-model','allow-live-gpu','confirm-data-authorization','confirm-exclusive-service'):p.add_argument('--'+flag,action='store_true')
+    p.add_argument('--timeout',type=float,default=90);a=p.parse_args();selftest()
+    if a.phase=='preflight':preflight()
+    if a.phase=='live':
+        need(a.confirm_local_model and a.allow_live_gpu and a.confirm_data_authorization and a.confirm_exclusive_service,'CONFIRMATION_REQUIRED')
+        live(a)
+if __name__=='__main__':main()
