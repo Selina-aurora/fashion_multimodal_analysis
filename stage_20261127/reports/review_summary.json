@@ -1,0 +1,15 @@
+{
+  "python_source_files": 158,
+  "shell_source_files": 1,
+  "review_copies": 158,
+  "added_review_docstrings": 1720,
+  "original_missing_public_definition_docstrings": 1707,
+  "review_lines_over_88": 4806,
+  "original_ast_parse_failures": 0,
+  "review_ast_equivalence_failures": 0,
+  "note": "AST equivalence ignores docstrings; this is not runtime equivalence or GPU validation.",
+  "archive_unit_tests_passed": 4,
+  "original_synthetic_selftests_passed": 3,
+  "format_lint_type_checks": "NOT_RUN_TOOLS_UNAVAILABLE",
+  "gpu_regression": "NOT_RUN"
+}
